@@ -2,13 +2,19 @@
 backend/target/
 *.class
 
-# Frontend — installed packages and build output, both regenerable
+# Frontend — installed packages and build output
 frontend/node_modules/
 frontend/.next/
+
+# Frontend — local environment variables and secrets
 frontend/.env*.local
 
-# General — machine-specific or secret files
+# General — machine-specific files and logs
 .env
 .DS_Store
 *.log
 .vscode/
+
+# Docker Compose — local configuration
+.docker-compose.yml
+docker-compose.yml
