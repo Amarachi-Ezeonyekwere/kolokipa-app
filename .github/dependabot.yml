@@ -10,6 +10,9 @@ updates:
     groups:
       backend-dependencies:
         patterns: ["*"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: npm
     directory: "/frontend"
@@ -30,3 +33,4 @@ updates:
   - package-ecosystem: docker
     directory: "/frontend"
     schedule: { interval: weekly }
+
