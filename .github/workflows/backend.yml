@@ -1,0 +1,396 @@
+name: backend
+
+# Triggers only on changes that can affect the backend build or deploy.
+# Allowlist the folder, then carve out markdown: README/docs/ADR edits never run this.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "backend/**"
+      - "!backend/**/*.md"
+      - ".github/workflows/backend.yml"
+  pull_request:
+    paths:
+      - "backend/**"
+      - "!backend/**/*.md"
+      - ".github/workflows/backend.yml"
+  workflow_dispatch:
+
+# Default for every job: read-only. Jobs that need more ask for it explicitly.
+permissions:
+  contents: read
+
+# A newer push cancels an older PR run. Never cancel main: it may be mid-deploy.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Tools no package manager tracks for us. Filled by scripts/set-tool-versions.sh.
+  JACOCO_VERSION: "0.8.16"
+  SONAR_MAVEN_VERSION: "5.9.0.7382"
+  SEMGREP_VERSION: "1.188.0"
+  SNYK_VERSION: "1.1309.0"
+
+jobs:
+  # 1. Compile, run the tests against a real Postgres, measure coverage, and send
+  #    it to SonarQube Cloud, which enforces the quality gate.
+  test:
+    name: Build, test, coverage, Sonar
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      # Matches production (RDS runs Postgres 17). Credentials match
+      # backend/src/test/resources/application.yml.
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: kolokipa
+          POSTGRES_USER: kolokipa
+          POSTGRES_PASSWORD: kolokipa_local
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U kolokipa"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0 # Sonar needs history to tell new code from old
+          persist-credentials: false
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+          cache-dependency-path: backend/pom.xml
+
+      # JaCoCo is invoked by full coordinates, so the pom stays untouched and local
+      # builds are unaffected. prepare-agent instruments the test JVM; report writes
+      # target/site/jacoco/jacoco.xml, which Sonar reads.
+      - name: Build, test, and measure coverage
+        run: >
+          ./mvnw -B -ntp
+          org.jacoco:jacoco-maven-plugin:${JACOCO_VERSION}:prepare-agent
+          verify
+          org.jacoco:jacoco-maven-plugin:${JACOCO_VERSION}:report
+
+      - name: Coverage summary
+        if: always()
+        run: |
+          if [ -f target/site/jacoco/jacoco.csv ]; then
+            PCT=$(awk -F, 'NR>1 {m+=$8; c+=$9} END {printf "%.1f", 100*c/(m+c)}' target/site/jacoco/jacoco.csv)
+            echo "### Backend line coverage: ${PCT}%" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: backend-test-reports
+          path: |
+            backend/target/surefire-reports
+            backend/target/site/jacoco
+          retention-days: 14
+
+      # The token exists only on these two steps, not while tests or Maven plugins run.
+      # A missing secret must fail loudly. Dependabot PRs get no secrets by design.
+      - name: Require Sonar token
+        if: github.actor != 'dependabot[bot]'
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: test -n "$SONAR_TOKEN" || { echo "::error::SONAR_TOKEN secret is not set"; exit 1; }
+
+      # qualitygate.wait makes the job fail when the SonarQube Cloud gate fails.
+      - name: Static analysis and quality gate (SonarQube Cloud)
+        if: github.actor != 'dependabot[bot]'
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: >
+          ./mvnw -B -ntp
+          org.sonarsource.scanner.maven:sonar-maven-plugin:${SONAR_MAVEN_VERSION}:sonar
+          -Dsonar.projectKey="${{ vars.SONAR_PROJECT_KEY_BACKEND }}"
+          -Dsonar.organization="${{ vars.SONAR_ORGANIZATION }}"
+          -Dsonar.host.url=https://sonarcloud.io
+          -Dsonar.qualitygate.wait=true
+
+  # 2. SAST: reads the source for insecure patterns (injection, JWT misuse, unsafe
+  #    config). Blocks on ERROR severity only, the high-confidence findings.
+  #    No secrets in this job.
+  semgrep:
+    name: SAST (Semgrep)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Semgrep (version pinned)
+        run: pipx install "semgrep==${SEMGREP_VERSION}"
+      - name: Scan backend source and Dockerfile
+        run: >
+          semgrep scan
+          --config p/java --config p/owasp-top-ten --config p/jwt --config p/dockerfile
+          --severity ERROR --error --metrics off
+          --sarif-output semgrep-backend.sarif
+          backend
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: semgrep-backend-sarif
+          path: semgrep-backend.sarif
+          retention-days: 14
+
+  # 3. SCA: checks every Maven dependency (Spring, Tomcat, Jackson, jjwt, ...) for
+  #    known CVEs. Blocks on HIGH/CRITICAL only when a fixed version exists.
+  snyk:
+    name: Dependency scan (Snyk)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+          cache-dependency-path: backend/pom.xml
+      - name: Install Snyk CLI (version pinned, no token in scope)
+        if: github.actor != 'dependabot[bot]'
+        run: npm install --global "snyk@${SNYK_VERSION}"
+      - name: Scan Maven dependencies
+        if: github.actor != 'dependabot[bot]'
+        working-directory: backend
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: |
+          test -n "$SNYK_TOKEN" || { echo "::error::SNYK_TOKEN secret is not set"; exit 1; }
+          snyk test --file=pom.xml --severity-threshold=high --fail-on=upgradable
+
+  # 4. Build the image and scan the exact image we would ship. This job has NO cloud
+  #    identity and NO write access, so a compromised scanner has nothing to steal.
+  #    On main it saves the scanned image as an artifact for the publish job.
+  build-scan:
+    name: Image build and scan
+    needs: [test, semgrep, snyk]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      LOCAL_IMAGE: kolokipa-backend:${{ github.sha }}
+      SHIP: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      # load: true keeps the image on this runner so Trivy scans what we ship.
+      # provenance/sbom off: ECR tags are immutable and attestations would turn the
+      # image into a multi-manifest index. Trivy produces our SBOM below.
+      - name: Build image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: backend
+          load: true
+          push: false
+          provenance: false
+          sbom: false
+          tags: ${{ env.LOCAL_IMAGE }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,scope=backend,mode=max
+
+      # Static check of the Dockerfile: running as root, etc.
+      - name: Scan Dockerfile (Trivy misconfiguration)
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
+        with:
+          scan-type: config
+          scan-ref: backend
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+
+      # CVEs in OS packages and the Java runtime inside the final image.
+      # ignore-unfixed: don't fail on things nobody can patch yet.
+      - name: Scan image (Trivy vulnerabilities)
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
+        with:
+          scan-type: image
+          image-ref: ${{ env.LOCAL_IMAGE }}
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+          trivyignores: .trivyignore
+
+      # SBOM: a CycloneDX inventory of everything inside the image.
+      - name: Generate SBOM
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
+        with:
+          scan-type: image
+          image-ref: ${{ env.LOCAL_IMAGE }}
+          format: cyclonedx
+          output: backend-sbom.cdx.json
+          exit-code: "0"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: backend-sbom
+          path: backend-sbom.cdx.json
+          retention-days: 30
+
+       # Gate: fail the build if the SBOM contains fixable High/Critical CVEs.
+      - name: Scan SBOM for Vulnerabilities
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
+        with:
+          scan-type: sbom
+          scan-ref: backend-sbom.cdx.json
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Save scanned image for publishing
+        if: env.SHIP == 'true'
+        run: docker save "$LOCAL_IMAGE" --output backend-image.tar
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: env.SHIP == 'true'
+        with:
+          name: backend-image
+          path: backend-image.tar
+          retention-days: 1
+
+  # 5. Push the SAME image that was scanned. The only job that holds AWS access
+  #    before the approval gate, and it runs no third-party scanner.
+  #    Skipped while DEPLOY_ENABLED is false (infrastructure destroyed).
+  publish:
+    name: Push to ECR
+    needs: build-scan
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write # lets this job swap its GitHub identity for AWS credentials
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: backend-image
+
+      - name: Configure AWS credentials (OIDC, push role)
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6
+        with:
+          role-to-assume: ${{ vars.AWS_ECR_PUSH_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      # Tags are immutable and unique per commit (backend-<sha>). Re-running a commit
+      # reuses the image already in ECR instead of failing on the duplicate tag.
+      - name: Push to ECR
+        run: |
+          ECR_URI=$(aws ssm get-parameter --name "/${{ vars.NAME_PREFIX }}/ecr-repo-uri" --query Parameter.Value --output text)
+          REPO_NAME="${ECR_URI#*/}"
+          TAG="backend-${GITHUB_SHA}"
+          docker load --input backend-image.tar
+          aws ecr get-login-password | docker login --username AWS --password-stdin "${ECR_URI%%/*}"
+          if aws ecr describe-images --repository-name "$REPO_NAME" --image-ids imageTag="$TAG" >/dev/null 2>&1; then
+            echo "Image $TAG already in ECR; reusing it."
+          else
+            docker tag "kolokipa-backend:${GITHUB_SHA}" "${ECR_URI}:${TAG}"
+            docker push "${ECR_URI}:${TAG}"
+          fi
+          echo "### Pushed \`${ECR_URI}:${TAG}\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # 6. Deploy. The `production` environment makes the job wait for your approval.
+  #    Terraform owns the service; this job only ships a new task definition
+  #    revision with the new image. ECS's circuit breaker rolls back a release that
+  #    never turns healthy, and the checks below fail the job if that happened.
+  deploy:
+    name: Deploy to ECS (manual approval)
+    needs: publish
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    environment:
+      name: production
+      url: ${{ steps.smoke.outputs.url }}
+    concurrency:
+      group: deploy-backend
+      cancel-in-progress: false
+    steps:
+      - name: Configure AWS credentials (OIDC, deploy role)
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      # Terraform publishes these at apply time, so nothing is copied by hand even
+      # though the load balancer address changes on every apply.
+      - name: Read deployment targets from SSM
+        id: targets
+        run: |
+          P="/${{ vars.NAME_PREFIX }}"
+          get() { aws ssm get-parameter --name "$P/$1" --query Parameter.Value --output text; }
+          {
+            echo "cluster=$(get ecs-cluster-name)"
+            echo "service=$(get backend-service-name)"
+            echo "alb=$(get alb-dns-name)"
+            echo "ecr=$(get ecr-repo-uri)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Roll out new task definition
+        env:
+          CLUSTER: ${{ steps.targets.outputs.cluster }}
+          SERVICE: ${{ steps.targets.outputs.service }}
+          IMAGE: ${{ steps.targets.outputs.ecr }}:backend-${{ github.sha }}
+        run: |
+          # Copy the current task definition, swap the image, register a new revision.
+          aws ecs describe-task-definition --task-definition "$SERVICE" --query taskDefinition > td.json
+          jq --arg IMG "$IMAGE" '
+            .containerDefinitions |= map(if .name == "backend" then .image = $IMG else . end)
+            | del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
+                  .compatibilities, .registeredAt, .registeredBy)' td.json > new-td.json
+          NEW_ARN=$(aws ecs register-task-definition --cli-input-json file://new-td.json \
+                    --query taskDefinition.taskDefinitionArn --output text)
+
+          # desired-count 1 also covers the first release (Terraform starts services at 0).
+          aws ecs update-service --cluster "$CLUSTER" --service "$SERVICE" \
+            --task-definition "$NEW_ARN" --desired-count 1 > /dev/null
+          aws ecs wait services-stable --cluster "$CLUSTER" --services "$SERVICE"
+
+          # "Stable" is not enough: confirm OUR revision is live, not a rollback to the old one.
+          aws ecs describe-services --cluster "$CLUSTER" --services "$SERVICE" \
+            | jq -e --arg ARN "$NEW_ARN" '
+                .services[0].deployments[]
+                | select(.status == "PRIMARY" and .taskDefinition == $ARN and .rolloutState == "COMPLETED")' > /dev/null \
+            || { echo "::error::Rollout did not complete; ECS rolled back or never became healthy."; exit 1; }
+
+      # Does the live system answer through the load balancer, and does a protected
+      # route refuse an anonymous caller?
+      - name: Smoke test through the load balancer
+        id: smoke
+        env:
+          ALB: ${{ steps.targets.outputs.alb }}
+        run: |
+          URL="http://${ALB}"
+          ok=0
+          for i in $(seq 1 20); do
+            if curl -sf "$URL/api/actuator/health" | grep -q '"status":"UP"'; then ok=1; break; fi
+            sleep 10
+          done
+          [ "$ok" = 1 ] || { echo "::error::Health check never returned UP"; exit 1; }
+          CODE=$(curl -s -o /dev/null -w '%{http_code}' "$URL/api/circles")
+          [ "$CODE" = "403" ] || { echo "::error::Anonymous /api/circles returned $CODE, expected 403"; exit 1; }
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+          echo "### Deployed backend-${GITHUB_SHA::7}: $URL" >> "$GITHUB_STEP_SUMMARY"
