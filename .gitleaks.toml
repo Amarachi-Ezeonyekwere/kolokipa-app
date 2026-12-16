@@ -1,0 +1,15 @@
+title = "kolokipa gitleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Known non-secrets"
+regexes = [
+  # Placeholder committed before the JWT secret moved to an environment variable (ADR-0024)
+  '''change-this-to-a-long-random-string-at-least-32-characters-for-security''',
+  # Throwaway key used only by unit tests
+  '''test-only-secret-never-used-in-real-deployment-32chars-min''',
+  # Local Docker Compose database password
+  '''kolokipa_local''',
+]
