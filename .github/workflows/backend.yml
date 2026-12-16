@@ -117,6 +117,7 @@ jobs:
           -Dsonar.projectKey="${{ vars.SONAR_PROJECT_KEY_BACKEND }}"
           -Dsonar.organization="${{ vars.SONAR_ORGANIZATION }}"
           -Dsonar.host.url=https://sonarcloud.io
+          -Dsonar.branch.name=master
           -Dsonar.qualitygate.wait=true
 
   # 2. SAST: reads the source for insecure patterns (injection, JWT misuse, unsafe
