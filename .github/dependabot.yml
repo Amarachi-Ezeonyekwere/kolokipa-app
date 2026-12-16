@@ -21,6 +21,11 @@ updates:
   - package-ecosystem: docker
     directory: "/backend"
     schedule: { interval: weekly }
+    ignore:
+      - dependency-name: "eclipse-temurin"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "maven"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: docker
     directory: "/frontend"
