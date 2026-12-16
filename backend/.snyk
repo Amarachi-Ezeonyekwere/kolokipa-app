@@ -1,0 +1,8 @@
+# Snyk (https://snyk.io) policy file
+version: v1.25.0
+ignore:
+  SNYK-JAVA-IOJSONWEBTOKEN-23387390:
+    - '*':
+        reason: App uses signed JWS tokens, not encrypted JWEs; no upstream patch available.
+        expires: 2027-06-16T00:00:00.000Z
+patch: {}
