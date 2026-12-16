@@ -12,6 +12,11 @@ this solves and why it was built this way.
 
 ---
 
+This repo owns the cloud infrastructure and its deployment pipeline. The infra code and its own CI/CD pipeline live in [`kolokipa-infra`](https://github.com/Amarachi-Ezeonyekwere/kolokipa-infra).
+
+---
+
+
 ## What it does
 
 - Create a savings circle with a contribution amount, cycle frequency,
@@ -149,6 +154,7 @@ kolokipa-app/
   in the order it was made, with context and consequences
 - [`docs/FUTURE_IMPROVEMENTS.md`](docs/FUTURE_IMPROVEMENTS.md) — known
   gaps, deliberately deferred, and why
+- [`docs/API.md`](docs/API.md) — how to integrate with the API
 
 ## Roadmap
 
