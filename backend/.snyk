@@ -5,4 +5,8 @@ ignore:
     - '*':
         reason: App uses signed JWS tokens, not encrypted JWEs; no upstream patch available.
         expires: 2027-06-16T00:00:00.000Z
+  SNYK-JAVA-COMFASTERXMLJACKSONCORE-24426171:
+    - '*':
+        reason: Transitive via jjwt-jackson; app does not deserialize untrusted polymorphic JSON.
+        expires: 2027-06-16T00:00:00.000Z
 patch: {}

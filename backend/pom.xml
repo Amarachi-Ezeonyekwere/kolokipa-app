@@ -30,7 +30,6 @@
 		<java.version>21</java.version>
 		<postgresql.version>42.7.15</postgresql.version>
 		<flyway.version>13.5.0</flyway.version>
-		<jackson-bom.version>2.21.10</jackson-bom.version>
 		<jaxb-core.version>4.0.10</jaxb-core.version>
 	</properties>
 	<dependencies>
