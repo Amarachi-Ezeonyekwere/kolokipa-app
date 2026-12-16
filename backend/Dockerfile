@@ -10,6 +10,7 @@ RUN mvn -B clean package -DskipTests
 
 # Stage 2: run with just a JRE, as an unprivileged user
 FROM eclipse-temurin:21-jre-alpine
+RUN apk update && apk upgrade --no-cache
 WORKDIR /app
 RUN addgroup -S app && adduser -S -G app app
 COPY --from=build /app/target/*.jar app.jar
